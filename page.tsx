@@ -162,26 +162,38 @@ export default function PatientScan() {
   const [isAnalyzing, setIsAnalyzing] = useState(false)
   const [analysis, setAnalysis] = useState<any>(null)
   const [attachedFile, setAttachedFile] = useState<File | null>(null)
+  const [error, setError] = useState<string | null>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
 
   const handleSampleSelect = (reportId: string) => {
     setReportText(sampleReportContent[reportId] || "")
     setAnalysis(null)
     setAttachedFile(null)
+    setError(null)
   }
 
   const handleFileAttach = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0]
-    if (file) {
-      setAttachedFile(file)
-      // Read file content if it's a text file
-      if (file.type === "text/plain" || file.name.endsWith(".txt")) {
-        const reader = new FileReader()
-        reader.onload = (e) => {
-          setReportText(e.target?.result as string)
-        }
-        reader.readAsText(file)
+    if (!file) return
+
+    setError(null)
+    setAttachedFile(file)
+
+    // Read file content if it's a text file
+    if (file.type === "text/plain" || file.name.endsWith(".txt")) {
+      const reader = new FileReader()
+      reader.onload = (event) => {
+        setReportText((event.target?.result as string) ?? "")
       }
+      reader.onerror = () => {
+        console.error("File read error:", reader.error)
+        setError("Could not read the attached file. Please try another file or paste the report text directly.")
+      }
+      reader.readAsText(file)
+    } else {
+      setError(
+        "This file type can't be read automatically. Please paste the report text into the box below before analyzing.",
+      )
     }
   }
 
@@ -190,6 +202,7 @@ export default function PatientScan() {
 
     setIsAnalyzing(true)
     setAnalysis(null)
+    setError(null)
 
     try {
       const response = await fetch("/api/analyze", {
@@ -202,12 +215,22 @@ export default function PatientScan() {
         }),
       })
 
-      if (!response.ok) throw new Error("Analysis failed")
+      if (!response.ok) {
+        let message = `Analysis failed (${response.status}). Please try again.`
+        try {
+          const errorData = await response.json()
+          if (errorData?.error) message = errorData.error
+        } catch {
+          // Response body was not JSON; keep the default message.
+        }
+        throw new Error(message)
+      }
 
       const data = await response.json()
       setAnalysis(data)
-    } catch (error) {
-      console.error("Analysis error:", error)
+    } catch (err) {
+      console.error("Analysis error:", err)
+      setError(err instanceof Error ? err.message : "Something went wrong while analyzing your report.")
     } finally {
       setIsAnalyzing(false)
     }
@@ -302,7 +325,13 @@ export default function PatientScan() {
         <CardDescription>Simple, easy-to-understand explanations of your medical report</CardDescription>
       </CardHeader>
       <CardContent>
-        {!analysis && !isAnalyzing && (
+        {error && !isAnalyzing && (
+          <Alert variant="destructive" className="mb-4">
+            <AlertCircle className="h-4 w-4" />
+            <AlertDescription>{error}</AlertDescription>
+          </Alert>
+        )}
+        {!analysis && !isAnalyzing && !error && (
           <div className="flex flex-col items-center justify-center h-[300px] text-center text-muted-foreground">
             <FileText className="h-12 w-12 mb-4 opacity-50" />
             <p>Select or paste a report and click analyze to see results</p>
