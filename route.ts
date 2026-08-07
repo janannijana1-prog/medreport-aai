@@ -96,8 +96,19 @@ const mockClinicianRadiologyAnalysis = {
 }
 
 export async function POST(request: Request) {
+  let body: unknown
   try {
-    const { report, mode, reportType } = await request.json()
+    body = await request.json()
+  } catch {
+    return Response.json({ error: "Invalid JSON in request body" }, { status: 400 })
+  }
+
+  try {
+    const { report, mode, reportType } = (body ?? {}) as {
+      report?: unknown
+      mode?: unknown
+      reportType?: unknown
+    }
 
     if (!report || typeof report !== "string") {
       return Response.json({ error: "Report text is required" }, { status: 400 })
