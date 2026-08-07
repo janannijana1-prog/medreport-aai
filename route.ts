@@ -1,3 +1,44 @@
+import { z } from "zod"
+
+const MAX_REPORT_CHARS = 20_000
+const MAX_BODY_BYTES = 64 * 1024
+const RATE_LIMIT_WINDOW_MS = 60_000
+const RATE_LIMIT_MAX_REQUESTS = 10
+
+const analyzeRequestSchema = z.object({
+  report: z.string().trim().min(1).max(MAX_REPORT_CHARS),
+  mode: z.enum(["patient", "clinician"]).default("clinician"),
+  reportType: z.enum(["lab", "radiology"]).default("radiology"),
+})
+
+// Per-instance limiter; replace with a shared store when running more than one instance.
+const rateLimitBuckets = new Map<string, { count: number; resetAt: number }>()
+
+function clientKey(request: Request): string {
+  const forwarded = request.headers.get("x-forwarded-for")?.split(",")[0]?.trim()
+  return forwarded || request.headers.get("x-real-ip") || "unknown"
+}
+
+function isRateLimited(key: string): boolean {
+  const now = Date.now()
+  const bucket = rateLimitBuckets.get(key)
+
+  if (!bucket || bucket.resetAt <= now) {
+    rateLimitBuckets.set(key, { count: 1, resetAt: now + RATE_LIMIT_WINDOW_MS })
+    return false
+  }
+
+  bucket.count += 1
+  return bucket.count > RATE_LIMIT_MAX_REQUESTS
+}
+
+function jsonResponse(body: unknown, status = 200, headers: Record<string, string> = {}): Response {
+  return Response.json(body, {
+    status,
+    headers: { "Cache-Control": "no-store, no-cache, must-revalidate", ...headers },
+  })
+}
+
 const mockPatientLabAnalysis = {
   summary:
     "Your blood work shows mostly normal results with a few values that your doctor may want to discuss with you. Overall, your kidney and liver function appear healthy.",
@@ -96,26 +137,44 @@ const mockClinicianRadiologyAnalysis = {
 }
 
 export async function POST(request: Request) {
-  try {
-    const { report, mode, reportType } = await request.json()
+  if (isRateLimited(clientKey(request))) {
+    return jsonResponse({ error: "Too many requests" }, 429, {
+      "Retry-After": String(Math.ceil(RATE_LIMIT_WINDOW_MS / 1000)),
+    })
+  }
 
-    if (!report || typeof report !== "string") {
-      return Response.json({ error: "Report text is required" }, { status: 400 })
+  if (!request.headers.get("content-type")?.includes("application/json")) {
+    return jsonResponse({ error: "Content-Type must be application/json" }, 415)
+  }
+
+  const declaredLength = Number(request.headers.get("content-length") ?? Number.NaN)
+  if (Number.isFinite(declaredLength) && declaredLength > MAX_BODY_BYTES) {
+    return jsonResponse({ error: "Request body too large" }, 413)
+  }
+
+  try {
+    const rawBody = await request.text()
+    if (rawBody.length > MAX_BODY_BYTES) {
+      return jsonResponse({ error: "Request body too large" }, 413)
     }
 
-    const isPatientMode = mode === "patient"
+    const parsed = analyzeRequestSchema.safeParse(JSON.parse(rawBody))
+    if (!parsed.success) {
+      return jsonResponse({ error: "Invalid request: a report of up to 20000 characters is required" }, 400)
+    }
+
+    const { mode, reportType } = parsed.data
     const isLabReport = reportType === "lab"
 
     // Simulate AI processing time
     await new Promise((resolve) => setTimeout(resolve, 1500))
 
-    if (isPatientMode) {
-      return Response.json(isLabReport ? mockPatientLabAnalysis : mockPatientRadiologyAnalysis)
-    } else {
-      return Response.json(isLabReport ? mockClinicianLabAnalysis : mockClinicianRadiologyAnalysis)
+    if (mode === "patient") {
+      return jsonResponse(isLabReport ? mockPatientLabAnalysis : mockPatientRadiologyAnalysis)
     }
-  } catch (error) {
-    console.error("Analysis error:", error)
-    return Response.json({ error: "Failed to analyze report" }, { status: 500 })
+
+    return jsonResponse(isLabReport ? mockClinicianLabAnalysis : mockClinicianRadiologyAnalysis)
+  } catch {
+    return jsonResponse({ error: "Failed to analyze report" }, 500)
   }
 }
